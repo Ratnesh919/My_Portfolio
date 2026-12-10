@@ -373,7 +373,7 @@ function getOpenRouterKeys() {
     return [...new Set(keys)];
 }
 
-// ── NVIDIA NIM Provider (PRIMARY) ──────────────────────────────────────────
+// ── NVIDIA NIM Provider (Failover) ─────────────────────────────────────────
 // Session-level flag: if NVIDIA returns 404 or 401, skip it for this invocation
 let _nvidiaDisabled = false;
 
@@ -411,7 +411,7 @@ async function callNvidiaDirect(nvidiaKey, payload) {
                             'Content-Type': 'application/json',
                             'Accept': 'application/json'
                         },
-                        timeout: 5000   // 5s max — don't let NVIDIA stall Groq fallback
+                        timeout: 5000   // 5s max — don't let NVIDIA stall failover
                     }
                 );
                 if (res.data?.choices?.[0]?.message?.content) {
@@ -424,13 +424,13 @@ async function callNvidiaDirect(nvidiaKey, payload) {
                 // 404 = endpoint not found — bail immediately (don't try remaining models)
                 if (status === 404) {
                     _nvidiaDisabled = true;
-                    console.warn('[NVIDIA NIM] 404 received — disabling NVIDIA for this session, falling back to Groq');
+                    console.warn('[NVIDIA NIM] 404 received — disabling NVIDIA for this session, falling back to next provider');
                     throw err;
                 }
                 // 401/403 = bad key — bail immediately
                 if (status === 401 || status === 403) {
                     _nvidiaDisabled = true;
-                    console.warn('[NVIDIA NIM] Auth failure — disabling NVIDIA for this session, falling back to Groq');
+                    console.warn('[NVIDIA NIM] Auth failure — disabling NVIDIA for this session, falling back to next provider');
                     throw err;
                 }
             }
@@ -570,41 +570,33 @@ let currentKeyIndex = 0;
 
 async function callGroqWithRetry(payload) {
     // Collect all available LLM providers
-    const nvidiaKeys = getNvidiaApiKeys();
     const groqKeys = getGroqApiKeys();
+    const nvidiaKeys = getNvidiaApiKeys();
     const geminiKeys = getGeminiApiKeys();
     const openaiKeys = getOpenAIApiKeys();
     const openrouterKeys = getOpenRouterKeys();
 
-    const hasAnyKeys = nvidiaKeys.length > 0 || groqKeys.length > 0 || geminiKeys.length > 0 || openaiKeys.length > 0 || openrouterKeys.length > 0;
+    const hasAnyKeys = groqKeys.length > 0 || nvidiaKeys.length > 0 || geminiKeys.length > 0 || openaiKeys.length > 0 || openrouterKeys.length > 0;
     if (!hasAnyKeys) {
-        throw new Error('MISSING_LLM_API_KEY: Please set NVIDIA_API_KEY, GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY in your Vercel environment variables.');
+        throw new Error('MISSING_LLM_API_KEY: Please set GROQ_API_KEY, NVIDIA_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY in your Vercel environment variables.');
     }
 
-    // 1. PRIMARY: Try NVIDIA NIM API (ultra-fast ~400ms neural inference)
-    if (nvidiaKeys.length > 0) {
-        for (const nvKey of nvidiaKeys) {
-            try {
-                const res = await callNvidiaDirect(nvKey, payload);
-                console.log('🟢 [NVIDIA NIM Primary Success] Response received from NVIDIA NIM!');
-                return res;
-            } catch (nvErr) {
-                console.warn('⚠️ [NVIDIA NIM Primary Failover]:', nvErr.response?.data || nvErr.message);
-            }
-        }
-    }
-
-    // 2. FAILOVER 1: Groq Multi-Key & Multi-Model Rotation
+    // 1. PRIMARY (Default): Groq Multi-Key & Multi-Model Rotation
     if (groqKeys.length > 0) {
-        const primaryModel = payload.model || 'qwen/qwen3.8-27b';
-        const modelsToTry = [
+        const defaultGroqModels = [
             'qwen/qwen3.8-27b',
             'openai/gpt-oss-20b',
             'qwen/qwen3.6-27b',
             'groq/compound-mini',
             'groq/compound',
-            'openai/gpt-oss-120b'
+            'openai/gpt-oss-120b',
+            'llama-3.3-70b-versatile',
+            'llama-3.1-8b-instant'
         ];
+        const requestedModel = payload.model && !payload.model.startsWith('meta/') ? payload.model : null;
+        const modelsToTry = requestedModel
+            ? [requestedModel, ...defaultGroqModels.filter(m => m !== requestedModel)]
+            : defaultGroqModels;
 
         for (const modelCandidate of modelsToTry) {
             let attempts = 0;
@@ -642,6 +634,20 @@ async function callGroqWithRetry(payload) {
                     currentKeyIndex = (currentKeyIndex + 1) % groqKeys.length;
                     attempts++;
                 }
+            }
+        }
+    }
+
+    // 2. FAILOVER 1: NVIDIA NIM API
+    if (nvidiaKeys.length > 0) {
+        for (const nvKey of nvidiaKeys) {
+            try {
+                console.log('🔄 [LLM Failover] Calling NVIDIA NIM API...');
+                const res = await callNvidiaDirect(nvKey, payload);
+                console.log('🟢 [NVIDIA NIM Failover Success] Response received from NVIDIA NIM!');
+                return res;
+            } catch (nvErr) {
+                console.warn('⚠️ [NVIDIA NIM Failover Error]:', nvErr.response?.data || nvErr.message);
             }
         }
     }
@@ -688,7 +694,7 @@ async function callGroqWithRetry(payload) {
         }
     }
 
-    throw new Error('All configured LLM providers (NVIDIA NIM, Groq, Gemini, OpenAI, OpenRouter) returned errors or rate limits.');
+    throw new Error('All configured LLM providers (Groq, NVIDIA NIM, Gemini, OpenAI, OpenRouter) returned errors or rate limits.');
 }
 
 // ── Circuit Breaker Setup ──────────────────────────────────────────────────────
@@ -938,8 +944,8 @@ app.get('/api/admin/test-providers', checkAdmin, async (req, res) => {
     const results = {
         timestamp: new Date().toISOString(),
         keys_detected: {
-            nvidia: getNvidiaApiKeys().length,
             groq: getGroqApiKeys().length,
+            nvidia: getNvidiaApiKeys().length,
             gemini: getGeminiApiKeys().length,
             openai: getOpenAIApiKeys().length,
             openrouter: getOpenRouterKeys().length
@@ -1343,10 +1349,10 @@ CRITICAL: NEVER output {"action":"none"} or dummy actions. If no action is neede
             ? [enrichedMessages[0], ...enrichedMessages.slice(1).slice(-6)]
             : enrichedMessages;
 
-        // Call the LLM through the Circuit Breaker (Primary: NVIDIA NIM -> Groq -> Gemini -> OpenAI)
+        // Call the LLM through the Circuit Breaker (Primary: Groq -> NVIDIA NIM -> Gemini -> OpenAI -> OpenRouter)
         const tokenLimit = isAdmin ? 1200 : 500;
         const response = await groqBreaker.fire({
-            model: 'meta/llama-3.3-70b-instruct',
+            model: 'qwen/qwen3.8-27b',
             messages: finalMessages,
             temperature: 0.7,
             max_tokens: tokenLimit
@@ -1387,7 +1393,7 @@ CRITICAL: NEVER output {"action":"none"} or dummy actions. If no action is neede
         });
 
     } catch (err) {
-        const isMissingKey = err.message?.includes('MISSING_GROQ_API_KEY');
+        const isMissingKey = err.message?.includes('MISSING_LLM_API_KEY') || err.message?.includes('MISSING_GROQ_API_KEY');
         const isExhausted = err.message?.includes('rate-limited') || err.message?.includes('exhausted');
         console.error('[Chat Error]', isMissingKey ? 'Missing GROQ_API_KEY env var' : (isExhausted ? 'All keys exhausted' : err.response?.data || err.message));
 
@@ -1705,6 +1711,7 @@ app.get('/api/health', checkAdmin, async (req, res) => {
     const hours   = Math.floor(uptimeSec / 3600);
     const minutes = Math.floor((uptimeSec % 3600) / 60);
     const seconds = Math.floor(uptimeSec % 60);
+    const groqKeys = getGroqApiKeys();
 
     res.json({
         status: 'ok',
@@ -1722,9 +1729,9 @@ app.get('/api/health', checkAdmin, async (req, res) => {
             }
         },
         api_keys: {
-            total: GROQ_API_KEYS.length,
+            total: groqKeys.length,
             current_index: currentKeyIndex,
-            current_key_preview: GROQ_API_KEYS[currentKeyIndex]?.slice(0, 12) + '...'
+            current_key_preview: groqKeys.length > 0 ? groqKeys[currentKeyIndex % groqKeys.length]?.slice(0, 12) + '...' : 'none'
         },
         memory_usage: {
             heap_used_mb:  (memUsage.heapUsed  / 1024 / 1024).toFixed(1),
